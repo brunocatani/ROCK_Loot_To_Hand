@@ -4,14 +4,14 @@ A Fallout 4 VR addon for ROCK: what you take from a container lands in your hand
 
 ## How it works
 
-Point a hand at a container and take an item from the quick-loot list. The item appears in the hand that points at the container. If that hand is busy (holding something or carrying a weapon), the other hand takes it; with no free hand it goes to your inventory as usual.
+Point a hand at a container and take an item from the quick-loot list. The item appears in the hand that points at the container. Take another item while that hand still holds the first one and they swap: the first item goes to your inventory and the new one takes its place in your hand. If the pointing hand is busy with anything else (a weapon, or something you picked up yourself), the other hand takes the item the same way; when neither hand can, it goes to your inventory as usual. Weapons you hold or carry are never swapped away.
 
 Only quick-loot takes go to a hand. The full container menu, bartering and items given by scripts go to your inventory. A stack (ammo, for example) puts one item in the hand and the rest in your inventory.
 
 ## Requirements and installation
 
 - Fallout 4 VR 1.2.72.0 and F4SEVR.
-- ROCK with Grab 2.1 and Input 2.1 and its requirements. With an older ROCK the addon logs the mismatch in `ROCK_Loot_To_Hand.log` and stays off.
+- ROCK with Grab 2.2 and Input 2.1 and its requirements. With an older ROCK the addon logs the mismatch in `ROCK_Loot_To_Hand.log` and stays off.
 
 Install through your mod manager and launch the game through F4SEVR. The plugin belongs at `Data/F4SE/Plugins/ROCK_Loot_To_Hand.dll`. There are no settings: remove the plugin to turn it off.
 

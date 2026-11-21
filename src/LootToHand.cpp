@@ -26,10 +26,32 @@ namespace rock_loot_to_hand
             api::Hand pointingHand{ api::Hand::None };
         };
 
-        struct PendingGrab
+        // A hand's delivery of one take: Stashing puts the item the addon
+        // placed earlier into the inventory, AwaitingGrab submits the take on
+        // the next gameplay frame, Grabbing waits for ROCK's inventory grab.
+        enum class Delivery : std::uint8_t
         {
+            Idle,
+            Stashing,
+            AwaitingGrab,
+            Grabbing,
+        };
+
+        struct HandSlot
+        {
+            // The reference the addon last put in this hand. It is the hand's
+            // loot only while the hand still holds exactly it, loose.
+            std::uint32_t lootReference{ 0 };
+            Delivery delivery{ Delivery::Idle };
             std::uint64_t command{ 0 };
-            std::uint32_t baseFormId{ 0 };
+            Take take{};
+        };
+
+        enum class HandUse : std::uint8_t
+        {
+            Busy,
+            Free,
+            HoldsLoot,
         };
 
         // The plugin's single runtime: one ROCK owner, one sink, one queue.
@@ -45,7 +67,7 @@ namespace rock_loot_to_hand
             bool bindFailureReported{ false };
             std::array<Take, kQueueCapacity> queue{};
             std::size_t queued{ 0 };
-            std::array<PendingGrab, 2> pending{}; // [0] right, [1] left
+            std::array<HandSlot, 2> hands{}; // [0] right, [1] left
         };
 
         Runtime s_runtime;
@@ -70,94 +92,176 @@ namespace rock_loot_to_hand
             return s_runtime.frameCallback != 0;
         }
 
-        // ROCK's own equip and grab refuse such a hand: it holds, pulls or
-        // catches something, carries a weapon, or is latched to a surface.
-        [[nodiscard]] bool handFree(const api::Hand hand) noexcept
+        // Free: ROCK's own equip and grab would accept the hand. HoldsLoot:
+        // the hand holds, loose, exactly the reference the addon put there.
+        // Anything else (a weapon grip or carry, another held object, a pull,
+        // a surface latch, an equip transition) is Busy and never touched.
+        [[nodiscard]] HandUse handUse(const api::Hand hand) noexcept
         {
             api::grab::HandInteractionState state{};
             if (s_runtime.grab->getHandInteractionState(s_runtime.client.owner(), hand, &state) != api::Status::Ok) {
-                return false;
+                return HandUse::Busy;
             }
             using Flag = api::grab::HandInteractionFlag;
             using Phase = api::grab::HandInteractionPhase;
-            constexpr auto occupied = static_cast<std::uint32_t>(Flag::LooseObject) |
-                static_cast<std::uint32_t>(Flag::LooseWeapon) | static_cast<std::uint32_t>(Flag::FiringGrip) |
-                static_cast<std::uint32_t>(Flag::PartGrip) | static_cast<std::uint32_t>(Flag::PartCarry) |
-                static_cast<std::uint32_t>(Flag::TouchGrab) | static_cast<std::uint32_t>(Flag::FixedSurfaceLatch) |
-                static_cast<std::uint32_t>(Flag::GlobalSurfaceLatch) |
-                static_cast<std::uint32_t>(Flag::NativeWeaponCarry) |
-                static_cast<std::uint32_t>(Flag::RockGripActive) |
-                static_cast<std::uint32_t>(Flag::TransitionSuppressed);
-            return (state.flags & static_cast<std::uint32_t>(Flag::Valid)) != 0 && (state.flags & occupied) == 0 &&
-                state.heldBodyCount == 0 &&
-                (state.phase == Phase::Idle || state.phase == Phase::Touching || state.phase == Phase::Selecting);
+            constexpr auto bit = [](const Flag flag) { return static_cast<std::uint32_t>(flag); };
+            constexpr auto loose = bit(Flag::LooseObject) | bit(Flag::LooseWeapon);
+            constexpr auto weaponOrLatch = bit(Flag::FiringGrip) | bit(Flag::PartGrip) | bit(Flag::PartCarry) |
+                bit(Flag::NativeWeaponCarry) | bit(Flag::RockGripActive) | bit(Flag::TouchGrab) |
+                bit(Flag::FixedSurfaceLatch) | bit(Flag::GlobalSurfaceLatch) | bit(Flag::TransitionSuppressed);
+            if ((state.flags & bit(Flag::Valid)) == 0) {
+                return HandUse::Busy;
+            }
+            if ((state.flags & (loose | weaponOrLatch)) == 0 && state.heldBodyCount == 0 &&
+                (state.phase == Phase::Idle || state.phase == Phase::Touching || state.phase == Phase::Selecting)) {
+                return HandUse::Free;
+            }
+            const auto loot = s_runtime.hands[handIndex(hand)].lootReference;
+            const bool holding = state.phase == Phase::Holding || state.phase == Phase::StashCandidate ||
+                state.phase == Phase::ConsumeCandidate;
+            return loot != 0 && state.targetFormId == loot && holding && (state.flags & loose) != 0 &&
+                    (state.flags & weaponOrLatch) == 0
+                ? HandUse::HoldsLoot
+                : HandUse::Busy;
         }
 
-        void pollPendingGrabs() noexcept
+        [[nodiscard]] bool submitGrab(const api::Hand hand, const Take& take, const api::Sample& sample) noexcept
+        {
+            api::grab::InventoryItemGrabRequest request{};
+            request.hand = hand;
+            request.baseFormId = take.baseFormId;
+            request.uniqueId = take.uniqueId;
+            request.worldGeneration = sample.worldGeneration;
+            request.skeletonGeneration = sample.skeletonGeneration;
+            request.providerGeneration = sample.providerGeneration;
+            std::uint64_t command = 0;
+            const auto status = s_runtime.grab->requestInventoryItemGrab(s_runtime.client.owner(), &request, &command);
+            if (status != api::Status::RequestQueued && status != api::Status::Ok) {
+                spdlog::warn("ROCK refused the take of {:08X} into the {} hand (status {}); it stays in the inventory",
+                    take.baseFormId, handName(hand), static_cast<std::uint32_t>(status));
+                return false;
+            }
+            auto& slot = s_runtime.hands[handIndex(hand)];
+            slot.delivery = Delivery::Grabbing;
+            slot.command = command;
+            slot.take = take;
+            spdlog::info("Taking {:08X} (uniqueID {}) into the {} hand, command {}", take.baseFormId, take.uniqueId,
+                handName(hand), command);
+            return true;
+        }
+
+        // The hand's loot goes to the inventory first; the take follows once
+        // ROCK reports the stash.
+        [[nodiscard]] bool submitStash(const api::Hand hand, const Take& take, const api::Sample& sample) noexcept
+        {
+            auto& slot = s_runtime.hands[handIndex(hand)];
+            api::grab::HeldInventoryStashRequest request{};
+            request.hand = hand;
+            request.targetFormId = slot.lootReference;
+            request.worldGeneration = sample.worldGeneration;
+            request.skeletonGeneration = sample.skeletonGeneration;
+            request.providerGeneration = sample.providerGeneration;
+            std::uint64_t command = 0;
+            const auto status = s_runtime.grab->requestHeldInventoryStash(s_runtime.client.owner(), &request, &command);
+            if (status != api::Status::RequestQueued && status != api::Status::Ok) {
+                spdlog::warn("ROCK refused to stash {:08X} from the {} hand (status {})", slot.lootReference,
+                    handName(hand), static_cast<std::uint32_t>(status));
+                return false;
+            }
+            spdlog::info("Swapping in the {} hand: stashing {:08X} for {:08X}, command {}", handName(hand),
+                slot.lootReference, take.baseFormId, command);
+            slot.delivery = Delivery::Stashing;
+            slot.command = command;
+            slot.take = take;
+            return true;
+        }
+
+        void pollDeliveries() noexcept
         {
             for (const auto hand : { api::Hand::Right, api::Hand::Left }) {
-                auto& pending = s_runtime.pending[handIndex(hand)];
-                if (!pending.command) {
+                auto& slot = s_runtime.hands[handIndex(hand)];
+                if (slot.delivery != Delivery::Stashing && slot.delivery != Delivery::Grabbing) {
                     continue;
                 }
                 api::grab::InteractionCommandResult result{};
                 const auto status =
-                    s_runtime.grab->getInteractionCommandResult(s_runtime.client.owner(), pending.command, &result);
+                    s_runtime.grab->getInteractionCommandResult(s_runtime.client.owner(), slot.command, &result);
                 if (status == api::Status::Ok && result.state == api::grab::InteractionCommandState::Queued) {
                     continue;
                 }
+                const bool succeeded =
+                    status == api::Status::Ok && result.state == api::grab::InteractionCommandState::Succeeded;
+                const char* const step = slot.delivery == Delivery::Stashing ? "Stash" : "Take";
                 if (status != api::Status::Ok) {
-                    spdlog::warn("Take of {:08X} into the {} hand: command {} no longer known to ROCK (status {})",
-                        pending.baseFormId, handName(hand), pending.command, static_cast<std::uint32_t>(status));
-                } else if (result.state == api::grab::InteractionCommandState::Succeeded) {
-                    spdlog::info("Took {:08X} into the {} hand (reference {:08X})", pending.baseFormId,
-                        handName(hand), result.targetFormId);
-                } else {
-                    spdlog::info("Take of {:08X} into the {} hand ended state={} failure={}; the item stays in the "
-                                 "inventory",
-                        pending.baseFormId, handName(hand), static_cast<std::uint32_t>(result.state),
+                    spdlog::warn("{} for {:08X} in the {} hand: command {} no longer known to ROCK (status {})", step,
+                        slot.take.baseFormId, handName(hand), slot.command, static_cast<std::uint32_t>(status));
+                } else if (!succeeded) {
+                    spdlog::info("{} for {:08X} in the {} hand ended state={} failure={}", step, slot.take.baseFormId,
+                        handName(hand), static_cast<std::uint32_t>(result.state),
                         static_cast<std::uint32_t>(result.failure));
                 }
-                pending = {};
+                slot.command = 0;
+                if (slot.delivery == Delivery::Stashing) {
+                    // Stashed or not, the old item is no longer this hand's
+                    // loot. The take goes in only if the hand is now free.
+                    slot.lootReference = 0;
+                    slot.delivery = Delivery::AwaitingGrab;
+                    continue;
+                }
+                if (succeeded) {
+                    slot.lootReference = result.targetFormId;
+                    spdlog::info("Took {:08X} into the {} hand (reference {:08X})", slot.take.baseFormId,
+                        handName(hand), result.targetFormId);
+                } else {
+                    spdlog::info("{:08X} stays in the inventory", slot.take.baseFormId);
+                }
+                slot.delivery = Delivery::Idle;
             }
         }
 
+        void submitAwaitingGrabs(const api::core::Snapshot& snapshot) noexcept
+        {
+            for (const auto hand : { api::Hand::Right, api::Hand::Left }) {
+                auto& slot = s_runtime.hands[handIndex(hand)];
+                if (slot.delivery != Delivery::AwaitingGrab) {
+                    continue;
+                }
+                slot.delivery = Delivery::Idle;
+                if (handUse(hand) != HandUse::Free) {
+                    spdlog::info("The {} hand did not come free; {:08X} stays in the inventory", handName(hand),
+                        slot.take.baseFormId);
+                    continue;
+                }
+                static_cast<void>(submitGrab(hand, slot.take, snapshot.sample));
+            }
+        }
+
+        // Each take goes to the pointing hand, else the other hand: a free
+        // hand takes it at once, a hand holding the addon's earlier take
+        // swaps that item into the inventory first. A hand mid-delivery is
+        // skipped.
         void submitQueuedTakes(const api::core::Snapshot& snapshot) noexcept
         {
-            std::array<bool, 2> claimed{ s_runtime.pending[0].command != 0, s_runtime.pending[1].command != 0 };
             for (std::size_t i = 0; i < s_runtime.queued; ++i) {
                 const auto& take = s_runtime.queue[i];
-                api::Hand hand = api::Hand::None;
-                for (const auto candidate : { take.pointingHand, otherHand(take.pointingHand) }) {
-                    if (!claimed[handIndex(candidate)] && handFree(candidate)) {
-                        hand = candidate;
+                bool delivered = false;
+                for (const auto hand : { take.pointingHand, otherHand(take.pointingHand) }) {
+                    if (s_runtime.hands[handIndex(hand)].delivery != Delivery::Idle) {
+                        continue;
+                    }
+                    const auto use = handUse(hand);
+                    if (use == HandUse::Free) {
+                        delivered = submitGrab(hand, take, snapshot.sample);
+                    } else if (use == HandUse::HoldsLoot) {
+                        delivered = submitStash(hand, take, snapshot.sample);
+                    }
+                    if (delivered) {
                         break;
                     }
                 }
-                if (hand == api::Hand::None) {
+                if (!delivered) {
                     spdlog::info("No free hand for {:08X}; it stays in the inventory", take.baseFormId);
-                    continue;
                 }
-                api::grab::InventoryItemGrabRequest request{};
-                request.hand = hand;
-                request.baseFormId = take.baseFormId;
-                request.uniqueId = take.uniqueId;
-                request.worldGeneration = snapshot.sample.worldGeneration;
-                request.skeletonGeneration = snapshot.sample.skeletonGeneration;
-                request.providerGeneration = snapshot.sample.providerGeneration;
-                std::uint64_t command = 0;
-                const auto status =
-                    s_runtime.grab->requestInventoryItemGrab(s_runtime.client.owner(), &request, &command);
-                if (status != api::Status::RequestQueued && status != api::Status::Ok) {
-                    spdlog::warn("ROCK refused the take of {:08X} into the {} hand (status {}); it stays in the "
-                                 "inventory",
-                        take.baseFormId, handName(hand), static_cast<std::uint32_t>(status));
-                    continue;
-                }
-                claimed[handIndex(hand)] = true;
-                s_runtime.pending[handIndex(hand)] = { command, take.baseFormId };
-                spdlog::info("Taking {:08X} (uniqueID {}) into the {} hand, command {}", take.baseFormId,
-                    take.uniqueId, handName(hand), command);
             }
             s_runtime.queued = 0;
         }
@@ -168,14 +272,18 @@ namespace rock_loot_to_hand
                 if (!snapshot || !bound()) {
                     return;
                 }
-                pollPendingGrabs();
-                // A menu or a world transition keeps the queue for the next
-                // gameplay frame; ROCK's generation guards refuse stale takes.
-                if (!s_runtime.queued || !snapshot->providerReady || !snapshot->frikSkeletonReady ||
-                    snapshot->menuBlocking || snapshot->configBlocking) {
+                pollDeliveries();
+                // A menu or a world transition keeps queued takes and awaiting
+                // grabs for the next gameplay frame; ROCK's generation guards
+                // refuse stale requests.
+                if (!snapshot->providerReady || !snapshot->frikSkeletonReady || snapshot->menuBlocking ||
+                    snapshot->configBlocking) {
                     return;
                 }
-                submitQueuedTakes(*snapshot);
+                submitAwaitingGrabs(*snapshot);
+                if (s_runtime.queued) {
+                    submitQueuedTakes(*snapshot);
+                }
             } catch (...) {
                 s_runtime.queued = 0;
             }
@@ -243,7 +351,7 @@ namespace rock_loot_to_hand
                 return;
             }
             s_runtime.bindFailureReported = true;
-            spdlog::error("Loot to Hand stays off: {} (status {}). It needs ROCK with Grab 2.1 and Input 2.1.", what,
+            spdlog::error("Loot to Hand stays off: {} (status {}). It needs ROCK with Grab 2.2 and Input 2.1.", what,
                 static_cast<std::uint32_t>(status));
         }
 
@@ -290,7 +398,7 @@ namespace rock_loot_to_hand
                 reportBindFailure("ROCK refused the binding", status);
                 return;
             }
-            spdlog::info("Bound ROCK Core 2.0, Grab 2.1 and Input 2.1");
+            spdlog::info("Bound ROCK Core 2.0, Grab 2.2 and Input 2.1");
         }
 
         void registerSink() noexcept
@@ -322,6 +430,6 @@ namespace rock_loot_to_hand
     void reset() noexcept
     {
         s_runtime.queued = 0;
-        s_runtime.pending = {};
+        s_runtime.hands = {};
     }
 }
