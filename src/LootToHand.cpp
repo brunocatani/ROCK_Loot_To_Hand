@@ -5,6 +5,7 @@
 #include <ROCK/Client.h>
 #include <ROCK/Grab.h>
 #include <ROCK/Input.h>
+#include <ROCK/Weapon.h>
 
 #include <array>
 
@@ -24,17 +25,22 @@ namespace rock_loot_to_hand
             std::uint32_t baseFormId{ 0 };
             std::uint16_t uniqueId{ 0 };
             api::Hand pointingHand{ api::Hand::None };
+            // A weapon ROCK equips (anything but grenades and mines): it is
+            // equipped into the hand instead of held there.
+            bool weapon{ false };
         };
 
         // A hand's delivery of one take: Stashing puts the item the addon
-        // placed earlier into the inventory, AwaitingGrab submits the take on
-        // the next gameplay frame, Grabbing waits for ROCK's inventory grab.
+        // placed earlier into the inventory, AwaitingGrab submits the take
+        // once the hand is free, Grabbing waits for ROCK's inventory grab and
+        // Equipping for ROCK's inventory equip.
         enum class Delivery : std::uint8_t
         {
             Idle,
             Stashing,
             AwaitingGrab,
             Grabbing,
+            Equipping,
         };
 
         struct HandSlot
@@ -52,6 +58,8 @@ namespace rock_loot_to_hand
             Busy,
             Free,
             HoldsLoot,
+            // ROCK's one publication after a hand lets go; Idle follows.
+            Releasing,
         };
 
         // The plugin's single runtime: one ROCK owner, one sink, one queue.
@@ -62,6 +70,7 @@ namespace rock_loot_to_hand
             const api::core::Api* core{};
             const api::grab::Api* grab{};
             const api::input::Api* input{};
+            const api::weapon::Api* weapon{};
             std::uint64_t frameCallback{ 0 };
             bool sinkRegistered{ false };
             bool bindFailureReported{ false };
@@ -112,6 +121,9 @@ namespace rock_loot_to_hand
             if ((state.flags & bit(Flag::Valid)) == 0) {
                 return HandUse::Busy;
             }
+            if (state.phase == Phase::Releasing && (state.flags & weaponOrLatch) == 0) {
+                return HandUse::Releasing;
+            }
             if ((state.flags & (loose | weaponOrLatch)) == 0 && state.heldBodyCount == 0 &&
                 (state.phase == Phase::Idle || state.phase == Phase::Touching || state.phase == Phase::Selecting)) {
                 return HandUse::Free;
@@ -125,8 +137,75 @@ namespace rock_loot_to_hand
                 : HandUse::Busy;
         }
 
+        // The stack a looted weapon is equipped from: the one the take names
+        // by its ExtraUniqueID, else the first unworn stack, else the first
+        // stack (ROCK offers a worn stack's unworn identical copies, which is
+        // where a weapon identical to the equipped one lands). Never the worn
+        // weapon itself: ROCK's capture refuses a worn stack without a copy.
+        [[nodiscard]] std::uint32_t weaponStackIndex(const Take& take) noexcept
+        {
+            constexpr std::uint32_t kMaxStacks = 64; // ROCK's captureInventoryWeapon limit
+            auto* player = RE::PlayerCharacter::GetSingleton();
+            auto* object = RE::TESForm::GetFormByID<RE::TESBoundObject>(take.baseFormId);
+            if (!player || !player->inventoryList || !object) {
+                return 0;
+            }
+            const RE::BSAutoReadLock lock{ player->inventoryList->rwLock };
+            for (const auto& entry : player->inventoryList->data) {
+                if (entry.object != object) {
+                    continue;
+                }
+                std::uint32_t unworn = kMaxStacks;
+                std::uint32_t index = 0;
+                for (auto* stack = entry.stackData.get(); stack && index < kMaxStacks;
+                    stack = stack->nextStack.get(), ++index) {
+                    if (stack->GetCount() <= 0) {
+                        continue;
+                    }
+                    const auto* tag = stack->extra ? stack->extra->GetByType<RE::ExtraUniqueID>() : nullptr;
+                    if (take.uniqueId != 0 && tag && tag->uniqueID == take.uniqueId) {
+                        return index;
+                    }
+                    if (unworn == kMaxStacks && !stack->IsEquipped()) {
+                        unworn = index;
+                    }
+                }
+                return unworn == kMaxStacks ? 0 : unworn;
+            }
+            return 0;
+        }
+
+        [[nodiscard]] bool submitEquip(const api::Hand hand, const Take& take) noexcept
+        {
+            const auto owner = s_runtime.client.owner();
+            api::weapon::EquipRequest request{};
+            request.hand = hand;
+            const auto stackIndex = weaponStackIndex(take);
+            auto status = s_runtime.weapon->captureInventoryWeapon(owner, take.baseFormId, stackIndex, &request.item);
+            std::uint64_t command = 0;
+            if (status == api::Status::Ok) {
+                status = s_runtime.weapon->requestInventoryEquip(owner, &request, &command);
+            }
+            if (status != api::Status::RequestQueued && status != api::Status::Ok) {
+                spdlog::warn("ROCK refused to equip {:08X} (stack {}) into the {} hand (status {}); it stays in the "
+                             "inventory",
+                    take.baseFormId, stackIndex, handName(hand), static_cast<std::uint32_t>(status));
+                return false;
+            }
+            auto& slot = s_runtime.hands[handIndex(hand)];
+            slot.delivery = Delivery::Equipping;
+            slot.command = command;
+            slot.take = take;
+            spdlog::info("Equipping {:08X} (stack {}) into the {} hand, command {}", take.baseFormId, stackIndex,
+                handName(hand), command);
+            return true;
+        }
+
         [[nodiscard]] bool submitGrab(const api::Hand hand, const Take& take, const api::Sample& sample) noexcept
         {
+            if (take.weapon) {
+                return submitEquip(hand, take);
+            }
             api::grab::InventoryItemGrabRequest request{};
             request.hand = hand;
             request.baseFormId = take.baseFormId;
@@ -176,10 +255,40 @@ namespace rock_loot_to_hand
             return true;
         }
 
+        // An equipped weapon is a weapon, not loot: the hand keeps it until
+        // the player holsters or drops it.
+        void pollEquip(const api::Hand hand, HandSlot& slot) noexcept
+        {
+            api::weapon::EquipResult result{};
+            const auto status =
+                s_runtime.weapon->getInventoryEquipResult(s_runtime.client.owner(), slot.command, &result);
+            using State = api::weapon::EquipState;
+            if (status == api::Status::Ok && (result.state == State::Queued || result.state == State::Switching)) {
+                return;
+            }
+            if (status != api::Status::Ok) {
+                spdlog::warn("Equip of {:08X} into the {} hand: command {} no longer known to ROCK (status {})",
+                    slot.take.baseFormId, handName(hand), slot.command, static_cast<std::uint32_t>(status));
+            } else if (result.state == State::Succeeded) {
+                spdlog::info("Equipped {:08X} into the {} hand (slot {})", slot.take.baseFormId, handName(hand),
+                    result.weaponSlot);
+            } else {
+                spdlog::info("Equip of {:08X} into the {} hand ended state={} failure={}; it stays in the inventory",
+                    slot.take.baseFormId, handName(hand), static_cast<std::uint32_t>(result.state),
+                    static_cast<std::uint32_t>(result.failure));
+            }
+            slot.command = 0;
+            slot.delivery = Delivery::Idle;
+        }
+
         void pollDeliveries() noexcept
         {
             for (const auto hand : { api::Hand::Right, api::Hand::Left }) {
                 auto& slot = s_runtime.hands[handIndex(hand)];
+                if (slot.delivery == Delivery::Equipping) {
+                    pollEquip(hand, slot);
+                    continue;
+                }
                 if (slot.delivery != Delivery::Stashing && slot.delivery != Delivery::Grabbing) {
                     continue;
                 }
@@ -226,8 +335,12 @@ namespace rock_loot_to_hand
                 if (slot.delivery != Delivery::AwaitingGrab) {
                     continue;
                 }
+                const auto use = handUse(hand);
+                if (use == HandUse::Releasing) {
+                    continue;
+                }
                 slot.delivery = Delivery::Idle;
-                if (handUse(hand) != HandUse::Free) {
+                if (use != HandUse::Free) {
                     spdlog::info("The {} hand did not come free; {:08X} stays in the inventory", handName(hand),
                         slot.take.baseFormId);
                     continue;
@@ -324,8 +437,11 @@ namespace rock_loot_to_hand
                 spdlog::info("Take queue full; {:08X} stays in the inventory", event.baseObjectFormID);
                 return;
             }
+            const auto* weapon = RE::TESForm::GetFormByID<RE::TESObjectWEAP>(event.baseObjectFormID);
+            const auto type = weapon ? weapon->weaponData.type.get() : RE::WEAPON_TYPE::kGrenade;
             s_runtime.queue[s_runtime.queued++] = { event.baseObjectFormID, event.uniqueID,
-                right ? api::Hand::Right : api::Hand::Left };
+                right ? api::Hand::Right : api::Hand::Left,
+                weapon && type != RE::WEAPON_TYPE::kGrenade && type != RE::WEAPON_TYPE::kMine };
         }
 
         class ContainerChangedSink final : public RE::BSTEventSink<RE::TESContainerChangedEvent>
@@ -351,7 +467,7 @@ namespace rock_loot_to_hand
                 return;
             }
             s_runtime.bindFailureReported = true;
-            spdlog::error("Loot to Hand stays off: {} (status {}). It needs ROCK with Grab 2.2 and Input 2.1.", what,
+            spdlog::error("Loot to Hand stays off: {} (status {}). It needs ROCK with Grab 2.2, Input 2.1 and Weapon 2.0.", what,
                 static_cast<std::uint32_t>(status));
         }
 
@@ -386,6 +502,10 @@ namespace rock_loot_to_hand
                 status = s_runtime.client.acquire(bits(api::input::Permission::Read), s_runtime.input);
             }
             if (status == api::Status::Ok) {
+                status = s_runtime.client.acquire(
+                    bits(api::weapon::Permission::Read, api::weapon::Permission::Write), s_runtime.weapon);
+            }
+            if (status == api::Status::Ok) {
                 status = s_runtime.core->registerFrameCallback(
                     s_runtime.client.owner(), &onRockFrame, nullptr, &s_runtime.frameCallback);
             }
@@ -395,10 +515,11 @@ namespace rock_loot_to_hand
                 s_runtime.core = nullptr;
                 s_runtime.grab = nullptr;
                 s_runtime.input = nullptr;
+                s_runtime.weapon = nullptr;
                 reportBindFailure("ROCK refused the binding", status);
                 return;
             }
-            spdlog::info("Bound ROCK Core 2.0, Grab 2.2 and Input 2.1");
+            spdlog::info("Bound ROCK Core 2.0, Grab 2.2, Input 2.1 and Weapon 2.0");
         }
 
         void registerSink() noexcept

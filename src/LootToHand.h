@@ -13,7 +13,9 @@
  * exact stack at the hand, grab it, return it to the inventory on failure)
  * and requestHeldInventoryStash (the shoulder stash's transfer of the held
  * item); this addon owns admission, hand choice and which held reference it
- * placed. Weapon grips, carries and other held objects are never swapped.
+ * placed. A weapon take is equipped into the chosen hand through Weapon
+ * requestInventoryEquip instead of held. Weapon grips, carries and other
+ * held objects are never swapped.
  *
  * Thread model: every function here and every callback it installs runs on
  * the game's main thread (F4SE messages, the container-changed sink, ROCK's
