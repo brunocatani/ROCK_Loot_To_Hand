@@ -17,6 +17,9 @@
  * requestInventoryEquip instead of held. Weapon grips, carries and other
  * held objects are never swapped.
  *
+ * Held apparel pressed against the body (Grab getHeldBodyTouch) for two
+ * seconds is stashed through requestHeldInventoryStash and then worn.
+ *
  * Thread model: every function here and every callback it installs runs on
  * the game's main thread (F4SE messages, the container-changed sink, ROCK's
  * frame callback). A container event raised on another thread (Papyrus item

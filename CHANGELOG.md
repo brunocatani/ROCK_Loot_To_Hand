@@ -10,3 +10,5 @@
   swapped; with no usable hand the item goes to the inventory.
 - A weapon taken that way is equipped into that hand by the same rule. A gun identical
   to the one you carry becomes a second gun; the one you carry stays in its hand.
+- Hold clothing or armor against your body for 2 seconds to put it on, with one hand
+  or both.
