@@ -2,7 +2,7 @@
 
 A Fallout 4 VR addon for ROCK: what you take from a container lands in your hand.
 
-**ROCK Loot to Hand is a personal mod.** It is not on Nexus Mods and will not be released there. It has no packaged release and no support: this repository is its source, and you build and use it at your own risk. You may use its code in your own mods. You may not release it, or bundle it into your own mod, mod list or pack, without the author's explicit permission. See [Source and license](#source-and-license).
+**ROCK Loot to Hand is a personal mod.** The author will not release it on Nexus Mods, so do not expect it there: what is in this repository is all that is provided. It has no packaged release and no support, and you build and use it at your own risk. You may use its code in your own mods. You may not release it, or bundle it into your own mod, mod list or pack, without the author's explicit permission. See [Source and license](#source-and-license).
 
 ## How it works
 
