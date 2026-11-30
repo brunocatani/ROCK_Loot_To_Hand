@@ -2,6 +2,8 @@
 
 A Fallout 4 VR addon for ROCK: what you take from a container lands in your hand.
 
+**ROCK Loot to Hand is a personal mod.** It is not on Nexus Mods and will not be released there. It has no packaged release and no support: this repository is its source, and you build and use it at your own risk. You may use its code in your own mods. You may not release it, or bundle it into your own mod, mod list or pack, without the author's explicit permission. See [Source and license](#source-and-license).
+
 ## How it works
 
 Point a hand at a container and take an item from the quick-loot list. The item appears in the hand that points at the container. Take another item while that hand still holds the first one and they swap: the first item goes to your inventory and the new one takes its place in your hand. If the pointing hand is busy with anything else (a weapon, or something you picked up yourself), the other hand takes the item the same way; when neither hand can, it goes to your inventory as usual. A weapon you take is equipped into that hand instead, by the same rule: a free hand, or the hand holding your earlier take, which goes to your inventory first. A gun identical to the one you carry becomes a second gun in the other hand; the one you carry stays where it is. Weapons you hold or carry are never swapped away.
@@ -15,7 +17,7 @@ Only quick-loot takes go to a hand. The full container menu, bartering and items
 - Fallout 4 VR 1.2.72.0 and F4SEVR.
 - ROCK with Grab 2.2, Input 2.1 and Weapon 2.0 and its requirements. With an older ROCK the addon logs the mismatch in `ROCK_Loot_To_Hand.log` and stays off.
 
-Install through your mod manager and launch the game through F4SEVR. The plugin belongs at `Data/F4SE/Plugins/ROCK_Loot_To_Hand.dll`. There are no settings: remove the plugin to turn it off.
+There is no packaged release: build it from source, below. The plugin belongs at `Data/F4SE/Plugins/ROCK_Loot_To_Hand.dll`. There are no settings: remove the plugin to turn it off.
 
 <details>
 <summary>Building from source</summary>
@@ -33,4 +35,11 @@ cmake --build build-fast --config Release
 
 ## Source and license
 
-[GNU GPL v3 only (GPL-3.0-only)](LICENSE).
+[Personal Mod License](LICENSE): the GNU GPL v3's terms with two added rules. In short:
+
+- You may read, build, run and change ROCK Loot to Hand for yourself.
+- You may copy parts of its code into a different mod of your own. Those parts are then under the GNU GPL v3.
+- You may not release ROCK Loot to Hand, a build of it or a renamed or repackaged version of it, on Nexus Mods or any other mod site, mod list, collection or pack, without the author's explicit permission.
+- You may not bundle it into your own mod, mod list or pack without that permission. Name it as a requirement and link to this repository.
+
+The license text decides; this summary does not replace it.
